@@ -63,6 +63,26 @@ EOF
     done' >> "$OUT/front.log" 2>&1 &
   echo $! > "$W/front.pid"
 
+  # Each controller gets a freshly started host: in run 48558193278, 1.5.5 started no video service
+  # for a session opened 12 s after the previous one closed.
+  nohup bash -c '
+    closed() { cat "$HOME"/Library/Logs/RustDesk/server/*.log 2>/dev/null | grep -c "Connection closed"; }
+    seen=$(closed)
+    while :; do
+      n=$(closed)
+      if [ "$n" -gt "$seen" ]; then
+        seen=$n
+        echo "$(date -u +%H:%M:%S) session closed, restarting the server"
+        pkill -9 -x RustDesk
+        sleep 3
+        nohup "'"$BIN"'" --server >> "'"$OUT"'/server-stdout.log" 2>&1 &
+        sleep 10
+        open "'"$W"'/Sink.app"
+      fi
+      sleep 2
+    done' >> "$OUT/restart.log" 2>&1 &
+  echo $! > "$W/restart.pid"
+
   for _ in $(seq 60); do
     grep -q "start rendezvous mediator" "$HOME/Library/Logs/RustDesk/server/RustDesk_rCURRENT.log" 2>/dev/null && break
     sleep 2
@@ -73,7 +93,7 @@ EOF
   ;;
 collect)
   screencapture -x "$OUT/final.png" 2>/dev/null || log "screencapture failed"
-  kill "$(cat "$W/front.pid")" 2>/dev/null
+  kill "$(cat "$W/front.pid")" "$(cat "$W/restart.pid")" 2>/dev/null
   pkill -9 -f "$APP/Contents/MacOS/RustDesk"
   sleep 2
   cp -R "$HOME/Library/Logs/RustDesk" "$OUT/rustdesk-log" 2>/dev/null

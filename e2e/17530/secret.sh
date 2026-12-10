@@ -36,7 +36,7 @@ seal)
   in=$2; out=$3
   mkdir -p "$out"
   tar -czf "$out/r.tgz" -C "$in" .
-  $OPENSSL rand -hex 32 > "$out/k"
+  $OPENSSL rand -hex 32 | tr -d '\r\n' > "$out/k"
   $OPENSSL enc -aes-256-cbc -pbkdf2 -salt -pass stdin -in "$out/r.tgz" -out "$out/results.tgz.enc" < "$out/k"
   $OPENSSL pkeyutl -encrypt -pubin -inkey "$HERE/me.pub.pem" "${OAEP[@]}" -in "$out/k" -out "$out/key.enc"
   rm -f "$out/k" "$out/r.tgz"

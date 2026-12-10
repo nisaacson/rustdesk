@@ -163,5 +163,6 @@ function Run-Build([string]$variant) {
 
 foreach ($variant in 'base', 'pr') {
   try { Run-Build $variant } catch { Log "!! $variant failed: $_" }
-  Start-Sleep 5
+  # The host restarts its server after each session; give it time to register again.
+  Start-Sleep 60
 }
