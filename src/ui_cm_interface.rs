@@ -878,6 +878,127 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
     quit_cm();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HEADLESS_CM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Default)]
+struct HeadlessCmHandler;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl InvokeUiCM for HeadlessCmHandler {
+    fn add_connection(&self, _client: &Client) {}
+    fn remove_connection(&self, _id: i32, _close: bool) {}
+    fn new_message(&self, _id: i32, _text: String) {}
+    fn change_theme(&self, _dark: String) {}
+    fn change_language(&self) {}
+    fn show_elevation(&self, _show: bool) {}
+    fn update_voice_call_state(&self, _client: &Client) {}
+    fn file_transfer_log(&self, _action: &str, _log: &str) {}
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ActiveTaskGuard {
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_one();
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn serve_headless_ipc(
+    mut incoming: parity_tokio_ipc::Incoming,
+    cm: ConnectionManager<HeadlessCmHandler>,
+    idle_timeout: std::time::Duration,
+) {
+    use std::sync::{atomic::AtomicUsize, Arc};
+    use tokio::{sync::Notify, time::Instant};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(Notify::new());
+    let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_timeout);
+
+    loop {
+        tokio::select! {
+            result = incoming.next() => {
+                match result {
+                    Some(Ok(stream)) => {
+                        log::debug!("Got new headless cm connection");
+                        active.fetch_add(1, Ordering::SeqCst);
+                        idle_deadline = None;
+                        let guard = ActiveTaskGuard {
+                            active: active.clone(),
+                            notify: notify.clone(),
+                        };
+                        let cm_clone = cm.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            IpcTaskRunner::<HeadlessCmHandler>::ipc_task(
+                                Connection::new(stream),
+                                cm_clone,
+                            )
+                            .await;
+                        });
+                    }
+                    Some(Err(err)) => {
+                        log::error!("Couldn't get headless cm client: {:?}", err);
+                    }
+                    None => break,
+                }
+            }
+            _ = notify.notified() => {
+                if active.load(Ordering::SeqCst) == 0 {
+                    idle_deadline = Some(Instant::now() + idle_timeout);
+                }
+            }
+            _ = async {
+                if let Some(deadline) = idle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if active.load(Ordering::SeqCst) == 0 {
+                    log::info!("Headless cm idle timeout reached, exiting");
+                    break;
+                }
+                idle_deadline = None;
+            }
+        }
+    }
+    CLIENTS.write().unwrap().clear();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::main(flavor = "current_thread")]
+async fn start_headless_ipc() {
+    let cm = ConnectionManager {
+        ui_handler: HeadlessCmHandler,
+    };
+    match ipc::new_listener("_cm").await {
+        Ok(incoming) => {
+            serve_headless_ipc(incoming, cm, HEADLESS_CM_IDLE_TIMEOUT).await;
+        }
+        Err(err) => {
+            log::error!("Failed to start headless cm ipc server: {}", err);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn run_headless_cm() {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(crate::ipc::start_pa);
+    start_headless_ipc();
+}
+
 #[cfg(target_os = "android")]
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_listen<T: InvokeUiCM>(
@@ -1909,6 +2030,145 @@ mod tests {
                 }
                 _ => panic!("unexpected data"),
             }
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn headless_cm_serves_fs_and_exits_after_idle() {
+        use std::time::Duration;
+
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pid = std::process::id();
+            let sock_path = std::path::PathBuf::from(format!("/tmp/rd_hcm_{pid}_1.sock"));
+            let dir = std::env::temp_dir().join(format!("rd_hcm_{pid}"));
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("sample.txt"), b"ok").unwrap();
+
+            let incoming = parity_tokio_ipc::Endpoint::new(sock_path.to_string_lossy().to_string())
+                .incoming()
+                .unwrap();
+            let cm = ConnectionManager {
+                ui_handler: HeadlessCmHandler,
+            };
+            let server_task = tokio::spawn(serve_headless_ipc(
+                incoming,
+                cm,
+                Duration::from_millis(120),
+            ));
+
+            let client_stream =
+                parity_tokio_ipc::Endpoint::connect(sock_path.to_string_lossy().to_string())
+                    .await
+                    .unwrap();
+            let mut client = Connection::new(client_stream);
+            client
+                .send(&Data::Login {
+                    id: 42,
+                    is_file_transfer: false,
+                    is_view_camera: false,
+                    is_terminal: false,
+                    port_forward: String::new(),
+                    peer_id: "peer1".to_string(),
+                    name: "Peer 1".to_string(),
+                    avatar: String::new(),
+                    authorized: true,
+                    keyboard: true,
+                    clipboard: true,
+                    audio: true,
+                    file: true,
+                    file_transfer_enabled: true,
+                    restart: true,
+                    recording: true,
+                    block_input: true,
+                    privacy_mode: true,
+                    from_switch: false,
+                })
+                .await
+                .unwrap();
+
+            // Stay connected longer than the idle timeout to ensure active sessions keep CM alive.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            assert!(!server_task.is_finished());
+
+            client
+                .send(&Data::FS(ipc::FS::ReadDir {
+                    dir: dir.to_string_lossy().to_string(),
+                    include_hidden: false,
+                }))
+                .await
+                .unwrap();
+            match client.next().await.unwrap().unwrap() {
+                Data::RawMessage(bytes) => {
+                    let mut msg = Message::new();
+                    msg.merge_from_bytes(&bytes).unwrap();
+                    assert!(msg.file_response().dir().path.contains(&format!("rd_hcm_{pid}")));
+                }
+                other => panic!("unexpected ipc response: {:?}", other),
+            }
+
+            client.send(&Data::Close).await.unwrap();
+            drop(client);
+
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("headless cm should exit after idle timeout")
+                .unwrap();
+
+            assert!(CLIENTS.read().unwrap().is_empty());
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn headless_cm_cancels_idle_exit_on_reconnect() {
+        use std::time::Duration;
+
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pid = std::process::id();
+            let sock_path = std::path::PathBuf::from(format!("/tmp/rd_hcm_{pid}_2.sock"));
+            let _ = fs::remove_file(&sock_path);
+
+            let incoming = parity_tokio_ipc::Endpoint::new(sock_path.to_string_lossy().to_string())
+                .incoming()
+                .unwrap();
+            let cm = ConnectionManager {
+                ui_handler: HeadlessCmHandler,
+            };
+            let server_task = tokio::spawn(serve_headless_ipc(
+                incoming,
+                cm,
+                Duration::from_millis(180),
+            ));
+
+            let first =
+                parity_tokio_ipc::Endpoint::connect(sock_path.to_string_lossy().to_string())
+                    .await
+                    .unwrap();
+            drop(first);
+
+            // Reconnect before the idle timeout expires; server must stay alive.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let second =
+                parity_tokio_ipc::Endpoint::connect(sock_path.to_string_lossy().to_string())
+                    .await
+                    .unwrap();
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            assert!(!server_task.is_finished());
+
+            drop(second);
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("headless cm should exit once final client disconnects")
+                .unwrap();
+
+            let _ = fs::remove_file(&sock_path);
         });
     }
 }

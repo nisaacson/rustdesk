@@ -717,6 +717,11 @@ pub fn core_main() -> Option<CoreMainAction> {
             // call connection manager to establish connections
             // meanwhile, return true to call flutter window to show control panel
             crate::ui_interface::start_option_status_sync();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                crate::ui_cm_interface::run_headless_cm();
+                return None;
+            }
         } else if args[0] == "--whiteboard" {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
